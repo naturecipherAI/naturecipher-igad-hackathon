@@ -135,12 +135,16 @@ def derive_ndvi_features(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def derive_lst_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Derive all LST-dependent features from lst_day_c / lst_night_c."""
-    if "lst_night_c" in df.columns:
-        df["lst_mean_c"] = (df["lst_day_c"] + df["lst_night_c"]) / 2
-        ref = df["lst_mean_c"]
-    else:
-        ref = df["lst_day_c"]
+    """
+    Derive all LST-dependent features from lst_day_c.
+
+    Night LST is never the reference. lst_night_c is empty for every row of every
+    processed region, so training derived lst_anomaly_c and tci from lst_day_c alone.
+    Synthesising a night value at inference would shift the reference by half the
+    assumed diurnal range and give these features a different meaning either side of
+    training, which is a silent train/serve skew rather than a missing feature.
+    """
+    ref = df["lst_day_c"]
     m = df["month"]
     df["lst_anomaly_c"] = _climatology_anomaly(ref, m)
     ref_name = ref.name if hasattr(ref, "name") else "lst_day_c"
@@ -267,8 +271,6 @@ class CascadeBridgeInference:
         df["lst_day_c"] = self.b3a.predict(X3)
         if self.b3b is not None:
             df["lst_night_c"] = self.b3b.predict(X3)
-        else:
-            df["lst_night_c"] = df["lst_day_c"] - 10.0
         df = derive_lst_features(df)
         df = derive_composite_features(df)
 

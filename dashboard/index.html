@@ -6,7 +6,7 @@
 <title>Cascade Bridge — Drought Forecast Bulletin | Nature Cipher</title>
 <link rel="icon" type="image/png" href="./favicon.png">
 <meta name="description" content="Seasonal drought forecasts for Kenya's ASALs. Satellite indicators are synthesised from atmospheric forecasts, so the model runs three months ahead of any observation.">
-<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<link rel="stylesheet" href="./vendor/maplibre-gl.css">
 <style>
 :root{
   --paper:#EEF1F3; --surface:#FFFFFF; --ink:#12181C; --ink-2:#3A4750;
@@ -233,7 +233,7 @@ a:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid var(-
 <body>
 <div class="wrap" id="app"><p class="note">Loading forecast…</p></div>
 
-<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="./vendor/maplibre-gl.js"></script>
 <script>
 // Inlined rather than linked so the mark renders before any network round-trip and
 // inherits the theme; currentColor is what makes one file work on both grounds.
@@ -678,7 +678,7 @@ function initMap(){
     dropOverlay();
     holder.className="mapfail";
     holder.textContent="Map library did not load. The rest of this page works without it. "
-      +"maplibre-gl is fetched from unpkg.com, so this view needs network access on first load.";
+      +"maplibre-gl is served from ./vendor, so this is a local file problem, not a network one.";
     return;
   }
   const map=new maplibregl.Map({

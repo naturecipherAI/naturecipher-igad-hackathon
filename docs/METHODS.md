@@ -43,10 +43,23 @@ In anticipatory action contexts, missed droughts are more costly than false alar
 
 ## Validation
 
-### Cascade Bridge Backtest (2021-2024, asal_north)
-- Accuracy: 0.667
-- F1: 0.692
-- Recall: 0.643
+### Cascade Bridge Backtest (2021-2024, n=48 months per region)
+
+Numbers below are the values in `dashboard/validation.json`, which is the file the
+dashboard renders. An earlier revision of this document quoted pre-bias-fix figures.
+
+| Region | Accuracy | Precision | Recall | F1 | Cascade lift over ERA5-only |
+|---|---|---|---|---|---|
+| asal_north | 0.438 | 0.241 | 0.583 | 0.341 | +0.041 |
+| asal_northeast | 0.500 | 0.324 | 0.917 | 0.478 | -0.034 |
+| asal_eastern | 0.625 | 0.393 | 0.917 | 0.550 | -0.021 |
+
+Drought base rate 0.25. Majority-class baseline accuracy 0.750 in all three regions.
+95% confidence interval on asal_north accuracy: 0.298 to 0.578.
+
+The interval is wide because n=48 with 12 positives. It is not yet possible to
+distinguish this model from chance on this sample, and no accuracy claim should be
+made until the backtest covers substantially more forecast-months.
 
 ### Retrospective Validation (January-March 2026)
 The cascade bridge pipeline was run on ERA5 reanalysis data for Jan-Mar 2026
