@@ -36,13 +36,15 @@ from pydantic import BaseModel, Field
 from inference.cascade_bridge import CascadeBridgeInference
 from inference.data_loader import REGIONS, load_drought_model, load_historical_parquet
 from inference.forecast_runner import OBSERVATION_COLS, SEASON_MAP, THRESHOLD
+from inference import store
 
 logger = logging.getLogger(__name__)
 
 LABEL_VERSION = os.getenv("CB_LABEL_VERSION", "annual_v0")
 CODE_COMMIT = os.getenv("CB_COMMIT", "unknown")
 
-app = FastAPI(title="Cascade Bridge model service", version="0.1.0")
+app = FastAPI(title="Cascade Bridge model service", version="0.2.0")
+store.init()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv("CB_ALLOW_ORIGINS", "http://localhost:8890,http://localhost:8899").split(","),
@@ -256,3 +258,132 @@ def explain(req: ExplainRequest):
                      "value": round(float(X.iloc[0][f]), 4)} for f, v in pairs],
         "method": "XGBoost pred_contribs (exact SHAP for trees)",
     }
+
+
+# ---- runs -----------------------------------------------------------------
+
+from fastapi import BackgroundTasks
+
+
+class RunRequest(BaseModel):
+    kind: str = Field("ensemble", description="ensemble | forecast")
+    members: Optional[int] = None
+    regions: List[str] = Field(default_factory=lambda: list(REGIONS))
+
+
+def _execute_run(run_id: str, req: RunRequest):
+    """Runs in the background so the dashboard can poll instead of holding a request open."""
+    import traceback
+    from inference.seas5_adapter import (CLIMATOLOGY_GRIB_KEY, FORECAST_GRIB_KEY,
+                                         _download_grib_from_s3, build_climatology)
+    from inference.ensemble_runner import (member_raw_frames, _region_member_probs,
+                                           _init_date_from_grib)
+    log = []
+
+    def emit(line):
+        log.append(line)
+        store.log_append(run_id, line)
+
+    try:
+        bucket = os.getenv("S3_BUCKET", "naturecipher-forecast")
+        region_aws = os.getenv("AWS_REGION", "us-east-1")
+        emit(f"run {run_id}")
+        emit(f"reduction member_wise  threshold {THRESHOLD}  labels {LABEL_VERSION}")
+        emit(f"regions {', '.join(req.regions)}")
+        emit("")
+        emit(f"connecting to s3://{bucket}  region {region_aws}")
+        import boto3
+        boto3.client("s3").head_bucket(Bucket=bucket)
+        emit("s3 connected")
+        emit(f"GET s3://{bucket}/{FORECAST_GRIB_KEY}")
+        gp = _download_grib_from_s3(FORECAST_GRIB_KEY)
+        emit(f"  {os.path.getsize(gp):,} bytes")
+        emit(f"GET s3://{bucket}/{CLIMATOLOGY_GRIB_KEY}")
+        cp = _download_grib_from_s3(CLIMATOLOGY_GRIB_KEY)
+        emit(f"  {os.path.getsize(cp):,} bytes")
+        emit("parsing ensemble members")
+        frames = member_raw_frames(gp, limit=req.members)
+        emit(f"parsed {len(frames)} members")
+        clim = build_climatology(cp)
+        emit("climatology built")
+
+        init = _init_date_from_grib(FORECAST_GRIB_KEY)
+        iy, im = int(init[:4]), int(init[5:7])
+
+        rows, layers = [], []
+        for region in req.regions:
+            emit("")
+            emit(f"GET s3://{bucket}/processed_v3/{region}/  (4 parquet splits)")
+            hist = _history(region)
+            emit(f"  {len(hist)} monthly rows, {int(hist.year.min())}-{int(hist.year.max())}")
+            emit(f"GET s3://{bucket}/models/{region}/block_3_model.json")
+            emit(f"  {len(_classifier(region).feature_names_in_)} features, "
+                 f"{_classifier(region).get_booster().num_boosted_rounds()} trees")
+            emit(f"GET s3://{bucket}/models/cascade_bridges/{region}/  (3 bridges)")
+            emit(f"running {len(frames)} members through the cascade for {region}")
+            probs = _region_member_probs(region, frames, clim, hist)
+            for (y, m) in sorted(probs):
+                p = np.asarray(probs[(y, m)], float)
+                lo, hi = np.percentile(p, (10, 90))
+                mean = float(p.mean())
+                rows.append({
+                    "region": region, "validYear": y, "validMonth": m,
+                    "leadMonths": (y - iy) * 12 + m - im,
+                    "droughtProb": round(mean, 3),
+                    "probP10": round(float(lo), 3), "probP90": round(float(hi), 3),
+                    "membersAboveThreshold": int((p >= THRESHOLD).sum()),
+                    "membersTotal": int(p.size),
+                    "ensembleAgreement": round(float((p >= THRESHOLD).mean()), 3),
+                    "signal": "drought" if mean >= THRESHOLD else "normal",
+                    "margin": round(mean - THRESHOLD, 3),
+                })
+            for (y, m) in sorted(probs):
+                p = np.asarray(probs[(y, m)], float)
+                emit(f"  {region} {y}-{m:02d}  mean={p.mean():.3f}  "
+                     f"{int((p >= THRESHOLD).sum())}/{p.size} above {THRESHOLD}")
+            emit(f"{region} done, {len(probs)} months")
+
+        emit("")
+        emit(f"writing {len(rows)} forecasts to runs.db")
+        store.add_forecasts(run_id, rows)
+        if layers:
+            store.add_layers(run_id, layers)
+        emit("done")
+        store.finish_run(run_id, "done", log=chr(10).join(log))
+    except Exception as e:
+        store.finish_run(run_id, "failed", error=str(e),
+                         log=chr(10).join(log) + chr(10) + traceback.format_exc())
+
+
+@app.post("/v1/runs")
+def start_run(req: RunRequest, bg: BackgroundTasks):
+    from inference.seas5_adapter import FORECAST_GRIB_KEY
+    from inference.ensemble_runner import _init_date_from_grib
+    run_id = store.create_run(
+        req.kind, regions=req.regions, members=req.members or 51,
+        reduction="member_wise", threshold=THRESHOLD, label_version=LABEL_VERSION,
+        code_commit=CODE_COMMIT, forecast_grib=FORECAST_GRIB_KEY,
+        init_date=_init_date_from_grib(FORECAST_GRIB_KEY))
+    bg.add_task(_execute_run, run_id, req)
+    return {"runId": run_id, "status": "running", "poll": f"/v1/runs/{run_id}"}
+
+
+@app.get("/v1/runs")
+def list_runs(limit: int = 40):
+    return {"runs": store.list_runs(limit)}
+
+
+@app.get("/v1/runs/latest")
+def latest_run():
+    r = store.latest_done()
+    if not r:
+        raise HTTPException(404, "No completed run yet. POST /v1/runs to start one.")
+    return r
+
+
+@app.get("/v1/runs/{run_id}")
+def get_run(run_id: str, layers: bool = False):
+    r = store.get_run(run_id, include_layers=layers)
+    if not r:
+        raise HTTPException(404, f"No run {run_id}")
+    return r

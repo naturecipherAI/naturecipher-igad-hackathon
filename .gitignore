@@ -55,3 +55,6 @@ docs/PITCH_SCRIPT.md
 # local credential drops, never commit
 .env.local*
 docs.zip
+
+# local run ledger
+runs.db
