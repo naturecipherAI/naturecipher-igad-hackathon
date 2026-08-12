@@ -13,6 +13,8 @@ Endpoints
     POST /v1/forecast            member-wise ensemble run, 51 members
     POST /v1/explain             SHAP contributions for one region-month
     POST /v1/detect              classifier on observed satellite features
+    POST /v1/chat                grounded Q&A over one run, numerals verified
+    POST /v1/bulletin            county bulletin prose, figures rendered from the run
 
 Every response carries X-Label-Version and X-Model-Commit so the client can prove that
 what it renders came from the artifacts it thinks it did.
@@ -36,7 +38,7 @@ from pydantic import BaseModel, Field
 from inference.cascade_bridge import CascadeBridgeInference
 from inference.data_loader import REGIONS, load_drought_model, load_historical_parquet
 from inference.forecast_runner import OBSERVATION_COLS, SEASON_MAP, THRESHOLD
-from inference import store
+from inference import llm, store
 
 logger = logging.getLogger(__name__)
 
@@ -387,3 +389,95 @@ def get_run(run_id: str, layers: bool = False):
     if not r:
         raise HTTPException(404, f"No run {run_id}")
     return r
+
+
+# ---- language layer -------------------------------------------------------
+
+class ChatRequest(BaseModel):
+    messages: List[Dict[str, str]]
+    run_id: Optional[str] = None
+
+
+class BulletinRequest(BaseModel):
+    run_id: Optional[str] = None
+
+
+def _run_for(run_id: Optional[str]) -> Dict:
+    r = store.get_run(run_id) if run_id else store.latest_done()
+    if not r:
+        raise HTTPException(404, "No completed run to talk about. Start one first.")
+    return r
+
+
+@app.get("/v1/chat/status")
+def chat_status():
+    return {"configured": llm.configured(), "model": llm.model_name() if llm.configured() else None}
+
+
+@app.post("/v1/chat")
+def chat(req: ChatRequest):
+    """Grounded Q&A over one run. Refuses rather than estimates, and every numeral in the
+    reply is checked against the run record before it is returned."""
+    if not llm.configured():
+        raise HTTPException(503, "Chat is not configured: set GROQ_API_KEY on the service.")
+    history = [m for m in req.messages if m.get("content")][-12:]
+    if not history:
+        raise HTTPException(400, "No message provided.")
+
+    run = _run_for(req.run_id)
+    try:
+        text, model = llm.chat(
+            llm.run_system_prompt(run, health()),
+            [{"role": "assistant" if m.get("role") == "assistant" else "user",
+              "content": str(m.get("content", ""))[:4000]} for m in history],
+        )
+    except llm.LlmError as e:
+        raise HTTPException(e.status, str(e))
+
+    return {
+        "reply": text or "No answer returned.",
+        "model": model,
+        "runId": run["id"],
+        "unverifiedNumbers": llm.unverified_numbers(text, run),
+    }
+
+
+@app.post("/v1/bulletin")
+def bulletin(req: BulletinRequest):
+    """Prose for a county bulletin. The model writes sentences; every figure in the
+    rendered table comes from the run record, so a mis-stated number cannot reach it."""
+    if not llm.configured():
+        raise HTTPException(503, "Bulletin is not configured: set GROQ_API_KEY on the service.")
+    run = _run_for(req.run_id)
+    try:
+        text, model = llm.chat(
+            llm.bulletin_system_prompt(run, health()),
+            [{"role": "user", "content": "Write the bulletin for this run."}],
+            max_tokens=1600, temperature=0.3, json_mode=True,
+        )
+        payload = llm.sanitise_bulletin(text)
+    except llm.LlmError as e:
+        raise HTTPException(e.status, str(e))
+
+    rows = [{
+        "region": f["region"],
+        "month": f"{f['valid_year']}-{f['valid_month']:02d}",
+        "prob": f.get("drought_prob"),
+        "p10": f.get("prob_p10"),
+        "p90": f.get("prob_p90"),
+        "membersAbove": f.get("members_above"),
+        "membersTotal": f.get("members_total"),
+        "signal": f.get("signal"),
+    } for f in run.get("forecasts", [])]
+
+    payload.update({
+        "model": model,
+        "runId": run["id"],
+        "initDate": run.get("init_date"),
+        "threshold": run.get("threshold"),
+        "rows": rows,
+        "unverifiedNumbers": llm.unverified_numbers(
+            " ".join([payload["headline"], payload["situation"], payload["confidence"]]
+                     + [a["why"] for a in payload["recommended_actions"]]), run),
+    })
+    return payload

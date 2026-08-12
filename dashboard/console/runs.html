@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Run forecast — Cascade Bridge</title>
+<link rel="stylesheet" href="vendor/maplibre-gl.css">
+<link rel="stylesheet" href="assets/console.css">
+</head>
+<body>
+<nav class="rail" id="rail"></nav>
+<main class="console">
+  <header class="band band-1">
+    <span class="page-title">Run forecast</span>
+    <span class="vsep"></span>
+    <nav class="tabs">
+      <a class="tab active" id="tab-run" href="runs.html">Run</a>
+      <a class="tab" id="tab-history" href="runs.html?view=history">History</a>
+      <a class="tab" id="tab-ask" href="runs.html?view=ask">Ask</a>
+    </nav>
+    <span class="grow"></span>
+    <button class="btn btn-teal" id="btn-run"></button>
+  </header>
+  <div class="band band-2">
+    <label class="search" id="search-box"></label>
+    <label class="select" id="members-select"></label>
+    <button class="btn btn-icon btn-ghost" id="btn-run-export" title="Export this run"></button>
+    <span id="svc-state" class="api-badge embedded" data-api-badge>EMBEDDED</span>
+  </div>
+  <section class="band band-4 runs-shell">
+    <div class="runs-main" id="band-4"></div>
+    <aside class="term" id="term">
+      <div class="term-bar">
+        <span class="term-title">Run log</span>
+        <span class="term-dot" id="term-dot"></span>
+        <span class="grow"></span>
+        <button class="btn btn-icon btn-ghost" id="term-copy" title="Copy log"></button>
+      </div>
+      <pre class="term-body" id="term-body"><span class="term-idle">Waiting for a run.</span></pre>
+    </aside>
+  </section>
+  <footer class="band band-5">
+    <div class="month-pills" id="run-meta"></div>
+    <div class="meta-footer">
+      <span class="kbd-hint"><kbd>[</kbd> rail &nbsp;<kbd>T</kbd> theme</span>
+      <span id="meta-issue" class="num"></span>
+    </div>
+  </footer>
+</main>
+
+<script src="vendor/maplibre-gl.js"></script>
+<script src="assets/data.js"></script>
+<script src="assets/format.js"></script>
+<script src="assets/shell.js"></script>
+<script src="assets/charts.js"></script>
+<script src="assets/components.js"></script>
+<script src="assets/ui-controls.js"></script>
+<script src="assets/api.js"></script>
+<script>
+(() => {
+  const F = CB.fmt, S = CB.state
+  CB.shell.init({ page: 'runs' })
+
+  const MONTHS = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+  /* the order the cascade runs them, so the table reads in the same sequence as the run log
+     rather than in whatever order the forecasts came back */
+  const REGION_ORDER = ['asal_north', 'asal_northeast', 'asal_eastern']
+  const regionLabel = r => r.replace('asal_', 'ASAL ').replace(/\b\w/g, c => c.toUpperCase())
+  const SUGGESTED = [
+    'Which region and month is most at risk in this run?',
+    'How accurate is this forecast?',
+    'What does the ensemble spread say about confidence?',
+    'Should Turkana act on the October call?',
+  ]
+
+  const st = {
+    view: ['history', 'ask'].includes(S.get('view')) ? S.get('view') : 'run',
+    chat: [],
+    chatBusy: false,
+    chatReady: null,
+    bulletin: null,
+    bulletinBusy: false,
+    members: Number(S.get('members')) || 51,
+    runId: S.get('run') || null,
+    run: null,
+    runs: [],
+    polling: null,
+    query: '',
+    call: ['drought', 'normal'].includes(S.get('call')) ? S.get('call') : 'all',
+  }
+
+  document.getElementById('search-box').innerHTML =
+    CB.icon('search') + '<input id="search-input" type="search" placeholder="Search run, region">'
+  document.getElementById('search-input').addEventListener('input', e => {
+    st.query = e.target.value.trim().toLowerCase(); render()
+  })
+
+  CB.ui.select(document.getElementById('members-select'), {
+    value: String(st.members),
+    options: [
+      { value: '51', label: 'All 51 members', hint: '~2 min' },
+      { value: '20', label: '20 members', hint: '~50 s' },
+      { value: '10', label: '10 members', hint: '~25 s' },
+      { value: '5', label: '5 members', hint: '~15 s' },
+    ],
+    onChange: v => { st.members = Number(v); S.set({ members: v }) },
+  })
+
+  const exportBtn = document.getElementById('btn-run-export')
+  exportBtn.innerHTML = CB.icon('download')
+  exportBtn.addEventListener('click', e => {
+    const run = st.run
+    if (!run) { CB.toast('No run loaded yet'); return }
+    CB.menu(e.currentTarget, [
+      { icon: 'download', label: 'Forecasts as CSV', action: () => {
+        const rows = [['run_id', 'region', 'valid_month', 'lead_months', 'drought_prob',
+          'prob_p10', 'prob_p90', 'members_above', 'members_total', 'signal']]
+        for (const f of run.forecasts) {
+          rows.push([run.id, f.region, `${f.valid_year}-${String(f.valid_month).padStart(2, '0')}`,
+            f.lead_months, f.drought_prob, f.prob_p10, f.prob_p90,
+            f.members_above, f.members_total, f.signal])
+        }
+        CB.download(`${run.id}.csv`, CB.csv(rows), 'text/csv')
+      } },
+      { icon: 'save', label: 'Run record as JSON', action: () =>
+        CB.download(`${run.id}.json`, JSON.stringify(run, null, 2), 'application/json') },
+      { icon: 'copy', label: 'Copy run id', action: () =>
+        navigator.clipboard?.writeText(run.id).then(() => CB.toast('Run id copied')) },
+    ])
+  })
+
+  const btn = document.getElementById('btn-run')
+  function paintButton(running) {
+    btn.disabled = !!running
+    btn.innerHTML = running
+      ? '<span class="spin"></span>Running'
+      : CB.icon('play') + 'Start forecast'
+  }
+  paintButton(false)
+  btn.addEventListener('click', startRun)
+
+  document.getElementById('tab-run').addEventListener('click', e => {
+    e.preventDefault(); st.view = 'run'; S.set({ view: null }); render()
+  })
+  document.getElementById('tab-history').addEventListener('click', e => {
+    e.preventDefault(); st.view = 'history'; S.set({ view: 'history' }); loadHistory()
+  })
+  document.getElementById('tab-ask').addEventListener('click', e => {
+    e.preventDefault(); st.view = 'ask'; S.set({ view: 'ask' }); render()
+  })
+
+  async function startRun() {
+    if (!CB.api.online) {
+      CB.toast('Model service not reachable. Start it with uvicorn inference.api:app --port 8080', 'warn')
+      return
+    }
+    paintButton(true)
+    try {
+      const r = await CB.api.startRun({ kind: 'ensemble', members: st.members })
+      st.runId = r.runId
+      S.set({ run: r.runId })
+      CB.toast(`Run started, ${st.members} members`)
+      poll()
+    } catch (e) {
+      paintButton(false)
+      CB.toast('Could not start the run: ' + e.message, 'warn')
+    }
+  }
+
+  function poll() {
+    clearInterval(st.polling)
+    st.polling = setInterval(async () => {
+      try {
+        const run = await CB.api.getRun(st.runId)
+        st.run = run
+        render()
+        if (run.status === 'done' || run.status === 'failed') {
+          clearInterval(st.polling); st.polling = null
+          paintButton(false)
+          CB.toast(run.status === 'done'
+            ? `Forecast ready in ${Math.round(run.duration_s)} seconds`
+            : 'Run failed: ' + (run.error || 'unknown'), run.status === 'done' ? 'ok' : 'warn')
+        }
+      } catch { /* keep polling */ }
+    }, 2000)
+  }
+
+  async function loadLatest() {
+    if (!CB.api.online) return render()
+    try {
+      st.run = st.runId ? await CB.api.getRun(st.runId) : await CB.api.latestRun()
+      if (st.run && (st.run.status === 'running' || st.run.status === 'queued')) {
+        paintButton(true); poll()
+      }
+    } catch { st.run = null }
+    render()
+  }
+
+  async function loadHistory() {
+    try { st.runs = (await CB.api.listRuns()).runs || [] } catch { st.runs = [] }
+    render()
+  }
+
+  function probBar(f) {
+    const lo = Math.min(f.prob_p10 ?? f.drought_prob, f.drought_prob)
+    const hi = Math.max(f.prob_p90 ?? f.drought_prob, f.drought_prob)
+    const pc = v => Math.max(0, Math.min(100, v * 100))
+    const cls = f.signal === 'drought' ? 'drought' : 'normal'
+    return `<span class="pbar">
+      <span class="pbar-band" style="left:${pc(lo)}%;width:${Math.max(pc(hi) - pc(lo), 0.8)}%"></span>
+      <span class="pbar-dot ${cls}" style="left:${pc(f.drought_prob)}%"></span>
+      <span class="pbar-thr" style="left:${pc(st.run?.threshold ?? 0.25)}%"></span>
+    </span>`
+  }
+
+  const secs = s => s == null ? F.DASH : s < 90 ? `${Math.round(s)} s` : `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`
+
+  function summaryHtml(run) {
+    const droughts = run.forecasts.filter(f => f.signal === 'drought').length
+    const facts = [
+      ['Initialised', run.init_date],
+      ['Members', run.members],
+      ['Reduction', run.reduction],
+      ['Threshold', run.threshold],
+      ['Labels', run.label_version],
+      ['Wall clock', secs(run.duration_s)],
+      ['Forecasts', `${run.forecasts.length} across ${run.regions.length} regions`],
+      ['Drought calls', `${droughts} of ${run.forecasts.length}`],
+    ]
+    const chip = (v, label) =>
+      `<button data-call="${v}" class="${st.call === v ? 'active' : ''}">${label}</button>`
+    return `<div class="run-summary">
+      <div class="rs-facts">${facts.map(([k, v]) =>
+        `<div class="rs-fact"><span class="rs-k">${k}</span><span class="rs-v num">${v}</span></div>`).join('')}</div>
+      <div class="rs-bar">
+        <div class="rs-legend">
+          <span><i class="lg-band"></i>p10 to p90</span>
+          <span><i class="lg-dot"></i>ensemble mean</span>
+          <span><i class="lg-thr"></i>threshold ${run.threshold}</span>
+        </div>
+        <span class="grow"></span>
+        <div class="call-filter" id="call-filter">${chip('all', 'All')}${chip('drought', 'Drought')}${chip('normal', 'Normal')}</div>
+      </div>
+    </div>`
+  }
+
+  /* every object the run actually fetched, read back off its own log rather than
+     restated from config, so the panel cannot drift from what the run did */
+  function provenanceHtml(run) {
+    const objects = []
+    const seen = new Set()
+    const lines = (run.log || '').split(String.fromCharCode(10))
+    lines.forEach((l, i) => {
+      const m = l.match(/^GET (s3:\/\/\S+)(.*)$/)
+      if (!m || seen.has(m[1])) return
+      seen.add(m[1])
+      /* the runner indents an object's size or row count under its GET; anything
+         unindented is the next step, not a property of this object */
+      const next = lines[i + 1] || ''
+      objects.push({ uri: m[1], note: (m[2] || '').trim(), detail: /^\s\s+\S/.test(next) ? next.trim() : '' })
+    })
+    if (!objects.length) return ''
+    return `<div class="card run-prov">
+      <h3>Objects read from S3 <span class="dim num">${objects.length}</span></h3>
+      <table class="prov-table"><tbody>${objects.map(o => `
+        <tr><td class="num prov-uri">${CB.esc(o.uri)} <span class="dim">${CB.esc(o.note)}</span></td>
+          <td class="r num dim">${CB.esc(o.detail)}</td></tr>`).join('')}</tbody></table>
+      <p class="prov-foot num dim">GRIB ${CB.esc(run.forecast_grib || F.DASH)} · commit ${CB.esc(run.code_commit || 'unknown')}</p>
+    </div>`
+  }
+
+  function resultsHtml() {
+    const run = st.run
+    if (!run) {
+      return CB.ui.emptyState({
+        icon: 'stations',
+        title: CB.api.online ? 'No forecast yet' : 'Model service not reachable',
+        body: CB.api.online
+          ? 'Press Start forecast. Every member of the weather forecast runs through the models and the result lands here.'
+          : `Start it with uvicorn inference.api:app --port 8080, then reload. Expected at ${CB.api.base}.`,
+      })
+    }
+    if (run.status === 'failed') {
+      return `<div class="col-scroll"><div class="card err-card">
+        <b>Run failed</b><p class="note">${run.error || 'No error recorded.'}</p>
+        <pre class="runlog">${(run.log || '').slice(-1200)}</pre></div></div>`
+    }
+    if (run.status !== 'done') {
+      return `<div class="col-scroll">${CB.ui.emptyState({
+        icon: 'stations', title: 'Running',
+        body: `${run.members} members through four models per region. Usually under two minutes.`,
+      })}</div>`
+    }
+
+    const byRegion = {}
+    for (const f of run.forecasts) {
+      if (st.call !== 'all' && f.signal !== st.call) continue
+      ;(byRegion[f.region] = byRegion[f.region] || []).push(f)
+    }
+    const q = st.query
+    const regions = Object.keys(byRegion)
+      .filter(r => !q || r.toLowerCase().includes(q))
+      .sort((a, b) => {
+        const ia = REGION_ORDER.indexOf(a), ib = REGION_ORDER.indexOf(b)
+        return (ia < 0 ? REGION_ORDER.length : ia) - (ib < 0 ? REGION_ORDER.length : ib) || a.localeCompare(b)
+      })
+    if (!regions.length) {
+      return `<div class="col-scroll run-results">${summaryHtml(run)}${CB.ui.emptyState({
+        icon: 'search',
+        title: st.call === 'all' ? 'No region matches' : `No ${st.call} calls`,
+        body: st.call === 'all'
+          ? `Nothing in this run matches "${st.query}".`
+          : `This run produced no ${st.call} call. Clear the filter to see all ${run.forecasts.length} forecasts.`,
+      })}</div>`
+    }
+
+    const groups = regions.map(region => `
+      <tr class="run-group"><th colspan="5">${regionLabel(region)}</th></tr>
+      ${byRegion[region].map(f => `
+        <tr>
+          <td class="num">${MONTHS[f.valid_month]} ${f.valid_year}</td>
+          <td>${probBar(f)}<span class="num pval">${f.drought_prob.toFixed(3)}</span></td>
+          <td class="r num dim">${(f.prob_p10 ?? 0).toFixed(3)} – ${(f.prob_p90 ?? 0).toFixed(3)}</td>
+          <td class="r num">${f.members_above} of ${f.members_total}</td>
+          <td class="r"><span class="pill ${f.signal}">${f.signal}</span></td>
+        </tr>`).join('')}`).join('')
+
+    return `<div class="col-scroll run-results">
+      ${summaryHtml(run)}
+      <div class="card run-card">
+        <table class="run-table">
+          <thead><tr><th>Month</th><th>Chance of drought</th><th class="r">p10 to p90</th>
+            <th class="r">Members above</th><th class="r">Call</th></tr></thead>
+          <tbody>${groups}</tbody>
+        </table>
+      </div>
+      ${provenanceHtml(run)}
+    </div>`
+  }
+
+  function unverifiedNote(nums) {
+    if (!nums || !nums.length) return ''
+    return `<div class="unver">${CB.icon('warn', 'sm')}<span>${nums.length === 1 ? 'This figure does' : 'These figures do'}
+      not appear in the run record: <b class="num">${nums.map(CB.esc).join(', ')}</b>. Treat as unverified.</span></div>`
+  }
+
+  function composerHtml(centred) {
+    return `<form class="ask-composer${centred ? ' centred' : ''}" id="ask-form">
+      <textarea id="ask-input" rows="1" placeholder="Ask about this run"
+        ${st.chatBusy ? 'disabled' : ''}></textarea>
+      <div class="ask-composer-bar">
+        <span class="ask-ground num">run ${CB.esc(st.run.id)}</span>
+        <span class="grow"></span>
+        <button class="ask-send" type="submit" title="Ask" ${st.chatBusy ? 'disabled' : ''}>${CB.icon('up', 'sm')}</button>
+      </div>
+    </form>`
+  }
+
+  function askHtml() {
+    if (st.chatReady === false) {
+      return `<div class="col-scroll">${CB.ui.emptyState({
+        icon: 'warn', title: 'Ask is not configured',
+        body: 'The model service has no GROQ_API_KEY, so it cannot answer questions. Set it and restart uvicorn.',
+      })}</div>`
+    }
+    if (!st.run) {
+      return `<div class="col-scroll">${CB.ui.emptyState({
+        icon: 'stations', title: 'No run to ask about',
+        body: 'Start a forecast first. Answers are grounded in one run and nothing else.',
+      })}</div>`
+    }
+
+    const chips = `<div class="ask-chips">${SUGGESTED.map(q =>
+      `<button type="button" data-ask="${CB.esc(q)}">${CB.esc(q)}</button>`).join('')}</div>`
+
+    /* empty state centres the composer the way a chat surface should open; once there is
+       a thread the composer drops to the foot and the thread scrolls above it */
+    if (!st.chat.length && !st.bulletin) {
+      return `<div class="ask-empty">
+        <div class="ask-hero">
+          <h2>Ask about this run</h2>
+          <p class="dim">Answers come from run <b class="num">${CB.esc(st.run.id)}</b> and nothing else. Every figure is checked against it.</p>
+          ${composerHtml(true)}
+          ${chips}
+          <button class="btn ask-bulletin-link" id="btn-bulletin" ${st.bulletinBusy ? 'disabled' : ''}>
+            ${st.bulletinBusy ? '<span class="spin"></span>Writing' : CB.icon('reports', 'sm') + 'Write the county bulletin'}</button>
+        </div>
+      </div>`
+    }
+
+    const turns = st.chat.map(m => `
+      <div class="ask-turn ${m.role}">
+        <span class="ask-who">${m.role === 'user' ? 'You' : 'Analyst'}</span>
+        <div class="ask-text">${CB.esc(m.content)}</div>
+        ${m.role === 'assistant' ? unverifiedNote(m.unverified) : ''}
+      </div>`).join('')
+
+    return `<div class="ask-shell">
+      <div class="ask-thread" id="ask-thread">
+        <div class="ask-thread-inner">
+          ${st.bulletin ? bulletinHtml(st.bulletin) : ''}
+          ${turns}
+          ${st.chatBusy ? '<div class="ask-turn assistant"><span class="ask-who">Analyst</span><div class="ask-text dim">Thinking</div></div>' : ''}
+        </div>
+      </div>
+      <div class="ask-foot">
+        <div class="ask-foot-inner">
+          ${composerHtml(false)}
+          <div class="ask-foot-actions">
+            <button class="btn btn-sm" id="btn-bulletin" ${st.bulletinBusy ? 'disabled' : ''}>
+              ${st.bulletinBusy ? '<span class="spin"></span>Writing' : CB.icon('reports', 'sm') + 'County bulletin'}</button>
+            <button class="btn btn-sm" id="btn-ask-reset">${CB.icon('refresh', 'sm')}New thread</button>
+          </div>
+        </div>
+      </div>
+    </div>`
+  }
+
+
+  const p3 = v => v === null || v === undefined ? F.DASH : Number(v).toFixed(3)
+
+  function bulletinHtml(b) {
+    const rows = b.rows.map(r => `
+      <tr><td>${CB.esc(regionLabel(r.region))}</td><td class="num">${CB.esc(r.month)}</td>
+        <td class="r num">${p3(r.prob)}</td>
+        <td class="r num dim">${p3(r.p10)} – ${p3(r.p90)}</td>
+        <td class="r num">${r.membersAbove} / ${r.membersTotal}</td>
+        <td class="r"><span class="pill ${r.signal}">${r.signal}</span></td></tr>`).join('')
+    return `<div class="card bulletin">
+      <div class="bl-head">
+        <span class="bl-kicker">County bulletin</span>
+        <h3>${CB.esc(b.headline)}</h3>
+      </div>
+
+      <section class="bl-sec">
+        <p>${CB.esc(b.situation)}</p>
+        <p class="dim">${CB.esc(b.confidence)}</p>
+      </section>
+
+      <section class="bl-sec">
+        <h4>Recommended actions</h4>
+        <div class="bl-actions">${b.recommended_actions.map(a => `
+          <div class="bl-act">
+            <span class="pill u-${a.urgency}">${a.urgency}</span>
+            <div class="bl-act-body"><b>${CB.esc(a.action)}</b><span class="dim">${CB.esc(a.why)}</span></div>
+          </div>`).join('')}</div>
+      </section>
+
+      <section class="bl-sec">
+        <h4>Forecasts in this run</h4>
+        <table class="run-table bl-table">
+          <thead><tr><th>Region</th><th>Month</th><th class="r">P</th><th class="r">p10 to p90</th>
+            <th class="r">Members</th><th class="r">Call</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </section>
+
+      <p class="prov-foot num dim">Figures rendered from run ${CB.esc(b.runId)}, not written by the model · init ${CB.esc(b.initDate)} · threshold ${b.threshold}</p>
+      ${unverifiedNote(b.unverifiedNumbers)}
+    </div>`
+  }
+
+
+  async function askQuestion(q) {
+    if (!q || st.chatBusy) return
+    st.chat.push({ role: 'user', content: q })
+    st.chatBusy = true
+    render()
+    try {
+      const res = await CB.api.chat(st.chat.map(m => ({ role: m.role, content: m.content })), st.run.id)
+      st.chat.push({ role: 'assistant', content: res.reply, unverified: res.unverifiedNumbers })
+    } catch (e) {
+      st.chat.push({ role: 'assistant', content: 'Could not answer: ' + e.message, unverified: [] })
+    }
+    st.chatBusy = false
+    render()
+  }
+
+  async function makeBulletin() {
+    if (st.bulletinBusy || !st.run) return
+    st.bulletinBusy = true
+    render()
+    try {
+      st.bulletin = await CB.api.bulletin(st.run.id)
+    } catch (e) {
+      CB.toast('Bulletin failed: ' + e.message, 'warn')
+    }
+    st.bulletinBusy = false
+    render()
+  }
+
+  function historyHtml() {
+    if (!st.runs.length) {
+      return CB.ui.emptyState({ icon: 'calendar', title: 'No runs recorded',
+        body: 'Runs are written to runs.db and stay there. Start one to populate the ledger.' })
+    }
+    return `<div class="col-scroll"><table class="run-table wide">
+      <thead><tr><th>Run</th><th>Started</th><th class="r">Members</th><th class="r">Seconds</th>
+        <th>Init date</th><th>Status</th></tr></thead>
+      <tbody>${st.runs.map(r => `
+        <tr class="clickable" data-run="${r.id}">
+          <td class="num" title="${r.id}">${r.id}</td>
+          <td class="num dim">${new Date(r.started_at * 1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})}</td>
+          <td class="r num">${r.members ?? ''}</td>
+          <td class="r num">${r.duration_s ? Math.round(r.duration_s) : ''}</td>
+          <td class="num dim">${r.init_date ?? ''}</td>
+          <td><span class="pill ${r.status === 'done' ? 'normal' : r.status === 'failed' ? 'drought' : ''}">${r.status}</span></td>
+        </tr>`).join('')}</tbody></table></div>`
+  }
+
+  function render() {
+    document.getElementById('tab-run').classList.toggle('active', st.view === 'run')
+    document.getElementById('tab-history').classList.toggle('active', st.view === 'history')
+    document.getElementById('tab-ask').classList.toggle('active', st.view === 'ask')
+    const band4 = document.getElementById('band-4')
+    band4.classList.toggle('ask-mode', st.view === 'ask')
+    band4.innerHTML =
+      st.view === 'history' ? historyHtml() : st.view === 'ask' ? askHtml() : resultsHtml()
+
+    const askInput = document.getElementById('ask-input')
+    if (askInput) {
+      const grow = () => {
+        askInput.style.height = 'auto'
+        askInput.style.height = Math.min(askInput.scrollHeight, 200) + 'px'
+      }
+      askInput.addEventListener('input', grow)
+      askInput.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault()
+          document.getElementById('ask-form').requestSubmit()
+        }
+      })
+      grow()
+      if (!st.chatBusy) askInput.focus()
+    }
+    document.getElementById('ask-form')?.addEventListener('submit', e => {
+      e.preventDefault()
+      const q = askInput.value.trim()
+      askInput.value = ''
+      askInput.style.height = 'auto'
+      askQuestion(q)
+    })
+    document.querySelectorAll('[data-ask]').forEach(b =>
+      b.addEventListener('click', () => askQuestion(b.dataset.ask)))
+    document.getElementById('btn-bulletin')?.addEventListener('click', makeBulletin)
+    document.getElementById('btn-ask-reset')?.addEventListener('click', () => {
+      st.chat = []; st.bulletin = null; render()
+    })
+    const thread = document.getElementById('ask-thread')
+    if (thread) thread.scrollTop = thread.scrollHeight
+
+    document.getElementById('call-filter')?.addEventListener('click', e => {
+      const b = e.target.closest('button[data-call]')
+      if (!b || b.dataset.call === st.call) return
+      st.call = b.dataset.call
+      S.set({ call: st.call === 'all' ? null : st.call })
+      render()
+    })
+
+    document.querySelectorAll('[data-run]').forEach(tr => tr.addEventListener('click', () => {
+      st.runId = tr.dataset.run; st.view = 'run'
+      S.set({ run: st.runId, view: null })
+      loadLatest()
+    }))
+
+    const run = st.run
+    document.getElementById('run-meta').innerHTML = run
+      ? `<span class="num dim">${run.id}</span>`
+      : ''
+    paintTerm()
+    document.getElementById('meta-issue').textContent = run
+      ? `init ${run.init_date} · ${run.members} members · ${run.reduction} · thr ${run.threshold}`
+      : 'no run loaded'
+  }
+
+  const term = document.getElementById('term')
+  const termBody = document.getElementById('term-body')
+  const termDot = document.getElementById('term-dot')
+  document.getElementById('term-copy').innerHTML = CB.icon('attach', 'sm')
+  document.getElementById('term-copy').addEventListener('click', () => {
+    navigator.clipboard?.writeText(termBody.textContent || '')
+      .then(() => CB.toast('Log copied')).catch(() => CB.toast('Clipboard blocked', 'warn'))
+  })
+
+  function paintTerm() {
+    const run = st.run
+    termDot.className = 'term-dot ' + (run ? run.status : 'idle')
+    if (!run || !run.log) {
+      termBody.innerHTML = '<span class="term-idle">Waiting for a run.</span>'
+      return
+    }
+    const atBottom = termBody.scrollHeight - termBody.scrollTop - termBody.clientHeight < 40
+    termBody.innerHTML = run.log.trimEnd().split(String.fromCharCode(10)).map(l => {
+      const m = l.match(/^\[(\d\d:\d\d:\d\d)\]\s?(.*)$/)
+      const body = m ? m[2] : l
+      const cls = /done$/.test(body) ? 'ok' : /fail|error|Traceback/i.test(body) ? 'bad'
+        : /^\s{2}\w/.test(body) ? 'row' : ''
+      return `<span class="tl ${cls}">${m ? `<i>${m[1]}</i>` : ''}${body.replace(/</g, '&lt;')}</span>`
+    }).join('') + (run.status === 'running' ? '<span class="tl caret">_</span>' : '')
+    if (atBottom) termBody.scrollTop = termBody.scrollHeight
+  }
+
+  CB.api.onChange(() => { render() })
+  CB.api.probe().then(async () => {
+    if (CB.api.online) {
+      try { st.chatReady = (await CB.api.chatStatus()).configured } catch { st.chatReady = false }
+    }
+    return st.view === 'history' ? loadHistory() : loadLatest()
+  })
+})()
+</script>
+</body>
+</html>
